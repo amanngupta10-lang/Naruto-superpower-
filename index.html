@@ -1,0 +1,829 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <title>Domain Expansion</title>
+  <style>
+    * {
+      box-sizing: border-box;
+      -webkit-tap-highlight-color: transparent;
+      user-select: none;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      background: #000;
+      overflow: hidden;
+      touch-action: manipulation;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    }
+
+    #stage {
+      position: fixed;
+      inset: 0;
+      width: 100vw;
+      height: 100dvh;
+      background: #000;
+      overflow: hidden;
+    }
+
+    #videoCanvas,
+    #skelCanvas {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      display: block;
+    }
+
+    #videoCanvas { z-index: 1; }
+
+    #memeOverlay {
+      position: absolute;
+      display: none;
+      pointer-events: none;
+      z-index: 2;
+    }
+
+    #skelCanvas {
+      z-index: 3;
+      pointer-events: none;
+    }
+
+    /* Tiny disappearing status dot/pill only while loading or switching camera */
+    #toast {
+      position: fixed;
+      bottom: max(18px, env(safe-area-inset-bottom));
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 10;
+      padding: 6px 14px;
+      border-radius: 999px;
+      background: rgba(0, 0, 0, 0.62);
+      color: rgba(255, 255, 255, 0.9);
+      font-size: 12px;
+      font-weight: 500;
+      letter-spacing: 0.2px;
+      pointer-events: none;
+      opacity: 0;
+      transition: opacity 0.25s ease;
+    }
+    #toast.show { opacity: 1; }
+
+    /* Shown ONLY if browser blocks auto-start or camera permission is denied */
+    #tapFallback {
+      position: fixed;
+      inset: 0;
+      z-index: 20;
+      background: #000;
+      display: none;
+      align-items: center;
+      justify-content: center;
+    }
+    #tapFallback.show { display: flex; }
+    #tapBtn {
+      background: rgba(255, 255, 255, 0.12);
+      color: #fff;
+      border: 1px solid rgba(255, 255, 255, 0.35);
+      border-radius: 999px;
+      padding: 13px 26px;
+      font-size: 15px;
+      font-weight: 600;
+      cursor: pointer;
+      backdrop-filter: blur(8px);
+    }
+    #tapBtn:active { transform: scale(0.97); }
+  </style>
+</head>
+<body>
+  <div id="stage">
+    <canvas id="videoCanvas"></canvas>
+    <img id="memeOverlay" alt="" />
+    <canvas id="skelCanvas"></canvas>
+  </div>
+
+  <div id="toast"></div>
+
+  <div id="tapFallback">
+    <button id="tapBtn">Tap to Open Camera</button>
+  </div>
+
+  <video id="videoEl" playsinline muted autoplay style="display:none;"></video>
+  <canvas id="procCanvas" style="display:none;"></canvas>
+
+  <script type="module">
+    import {
+      FilesetResolver,
+      FaceLandmarker,
+      HandLandmarker
+    } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
+    // ----- Sign config (ported directly from its_giving_jjk_v2.py) -----
+    const POSES = [
+      "gojo_satoru",
+      "ryomen_sukuna",
+      "mahito",
+      "megumi_mahoraga",
+      "hakari_kinji",
+      "okkotsu_yuta",
+      "higuruma_hiromi"
+    ];
+
+    const ORDER = [
+      "megumi_mahoraga",
+      "hakari_kinji",
+      "okkotsu_yuta",
+      "mahito",
+      "ryomen_sukuna",
+      "higuruma_hiromi",
+      "gojo_satoru"
+    ];
+
+    const FACE_SCALE = 2.0;
+    const MAX_SIZE = 0.6;
+    const HOLD_FRAMES = 10;
+    const ARM = {
+      gojo_satoru: 5,
+      ryomen_sukuna: 5,
+      mahito: 5,
+      megumi_mahoraga: 5,
+      hakari_kinji: 5,
+      okkotsu_yuta: 5,
+      higuruma_hiromi: 5
+    };
+
+    const LIMITS = {
+      gojo_satoru: {
+        up: [">", 1.4],
+        cross: ["<", 0.25],
+        curl: ["<", 1.0]
+      },
+      ryomen_sukuna: {
+        up: [">", 1.4],
+        pinky: ["<", 1.55],
+        press: ["<", 0.4]
+      },
+      mahito: {
+        up: [">", 1.4],
+        drop: [">", 0.15],
+        press: ["<", 0.4],
+        pinkies: ["<", 0.4]
+      },
+      megumi_mahoraga: {
+        fist: ["<", 1.0],
+        reach: ["<", 1.3],
+        gap: ["<", 1.8]
+      },
+      hakari_kinji: {
+        pinch: ["<", 0.3],
+        ok_fingers: [">", 1.15],
+        flat: [">", 1.15],
+        tilt: [">", -0.7],
+        lower: [">", 0.3]
+      },
+      okkotsu_yuta: {
+        up: [">", 1.4],
+        straight: [">", 1.15],
+        curl: ["<", 1.1],
+        thumb_up: [">", 0.6],
+        thumb_out: [">", 0.65]
+      },
+      higuruma_hiromi: {
+        cover: ["<", 0.6]
+      }
+    };
+
+    // 5-color hand skeleton (exact RGB mapping of Python BGR BONES)
+    const BONES = [
+      [[0, 1, 2, 3, 4], "rgb(200,200,200)"],   // thumb
+      [[0, 5, 6, 7, 8], "rgb(255,0,255)"],     // index
+      [[0, 9, 10, 11, 12], "rgb(255,255,0)"],  // middle
+      [[0, 13, 14, 15, 16], "rgb(255,165,0)"], // ring
+      [[0, 17, 18, 19, 20], "rgb(0,255,255)"]  // pinky
+    ];
+
+    const MODEL_URLS = {
+      face: "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task",
+      hand: "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task"
+    };
+    const WASM_URL = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm";
+
+    // ----- DOM -----
+    const stage = document.getElementById("stage");
+    const videoCanvas = document.getElementById("videoCanvas");
+    const vctx = videoCanvas.getContext("2d");
+    const skelCanvas = document.getElementById("skelCanvas");
+    const sctx = skelCanvas.getContext("2d");
+    const procCanvas = document.getElementById("procCanvas");
+    const pctx = procCanvas.getContext("2d");
+    const videoEl = document.getElementById("videoEl");
+    const memeOverlay = document.getElementById("memeOverlay");
+    const toast = document.getElementById("toast");
+    const tapFallback = document.getElementById("tapFallback");
+    const tapBtn = document.getElementById("tapBtn");
+
+    // ----- State -----
+    let faceLandmarker = null;
+    let handLandmarker = null;
+    let modelsReady = false;
+    let stream = null;
+    let camReady = false;
+    let facingMode = "user";
+    let flipVideo = true;
+    let showSkeleton = true;
+    let lastTs = -1;
+    let toastTimer = 0;
+
+    let vw = window.innerWidth;
+    let vh = window.innerHeight;
+    let dpr = Math.min(window.devicePixelRatio || 1, 2);
+
+    let shown = null;
+    let lastOverlayPose = null;
+    let hold = 0;
+    let arm = Object.fromEntries(POSES.map((p) => [p, 0]));
+    let smCenter = null;
+    let smH = null;
+
+    // ----- Toast helper -----
+    function showToast(msg, autoHideMs = 0) {
+      clearTimeout(toastTimer);
+      toast.textContent = msg;
+      toast.classList.add("show");
+      if (autoHideMs > 0) {
+        toastTimer = setTimeout(() => toast.classList.remove("show"), autoHideMs);
+      }
+    }
+
+    function hideToast() {
+      clearTimeout(toastTimer);
+      toast.classList.remove("show");
+    }
+
+    // ----- Viewport sizing -----
+    function resizeStage() {
+      vw = stage.clientWidth || window.innerWidth;
+      vh = stage.clientHeight || window.innerHeight;
+      dpr = Math.min(window.devicePixelRatio || 1, 2);
+      videoCanvas.width = Math.max(1, Math.round(vw * dpr));
+      videoCanvas.height = Math.max(1, Math.round(vh * dpr));
+      skelCanvas.width = Math.max(1, Math.round(vw * dpr));
+      skelCanvas.height = Math.max(1, Math.round(vh * dpr));
+    }
+    window.addEventListener("resize", resizeStage);
+    window.addEventListener("orientationchange", () => setTimeout(resizeStage, 120));
+    resizeStage();
+
+    // ----- Preload GIF assets silently -----
+    const assets = {};
+    function makePlaceholderUrl(label) {
+      const c = document.createElement("canvas");
+      c.width = 300;
+      c.height = 300;
+      const ctx = c.getContext("2d");
+      ctx.fillStyle = "rgba(220, 0, 0, 0.85)";
+      ctx.beginPath();
+      ctx.arc(150, 150, 140, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = "#fff";
+      ctx.font = "bold 24px sans-serif";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(label, 150, 150, 260);
+      return c.toDataURL("image/png");
+    }
+
+    for (const pose of POSES) {
+      const url = `./assets/${pose}.gif`;
+      const img = new Image();
+      img.onload = () => {
+        assets[pose] = {
+          url,
+          aspect: img.naturalWidth / Math.max(1, img.naturalHeight),
+          img
+        };
+      };
+      img.onerror = () => {
+        const ph = makePlaceholderUrl(pose);
+        const phImg = new Image();
+        phImg.src = ph;
+        assets[pose] = { url: ph, aspect: 1.0, img: phImg };
+      };
+      img.src = url;
+    }
+
+    // ----- Math helpers -----
+    const dist = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
+
+    function nextTimestamp() {
+      const now = Math.floor(performance.now());
+      lastTs = Math.max(now, lastTs + 1);
+      return lastTs;
+    }
+
+    // ----- Geometry classes (1:1 port) -----
+    class Face {
+      constructor(lms, W, H) {
+        const p = lms.map((l) => [l.x * W, l.y * H]);
+        let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+        for (const [x, y] of p) {
+          if (x < x0) x0 = x;
+          if (y < y0) y0 = y;
+          if (x > x1) x1 = x;
+          if (y > y1) y1 = y;
+        }
+        this.w = x1 - x0;
+        this.h = y1 - y0;
+        this.center = [(x0 + x1) / 2, (y0 + y1) / 2];
+        this.mouth = [(p[13][0] + p[14][0]) / 2, (p[13][1] + p[14][1]) / 2];
+      }
+    }
+
+    class Hand {
+      constructor(lms, W, H, side = null) {
+        const p = lms.map((l) => [l.x * W, l.y * H]);
+        this.pts = p;
+        this.side = side;
+
+        const palmIdx = [0, 5, 9, 13, 17];
+        this.palm = [
+          palmIdx.reduce((s, i) => s + p[i][0], 0) / 5,
+          palmIdx.reduce((s, i) => s + p[i][1], 0) / 5
+        ];
+        const size = Math.max(dist(p[0], p[9]), 1e-3);
+        this.size = size;
+
+        const tips = [8, 12, 16, 20];
+        this.reach = {};
+        this.fold = {};
+        this.above = {};
+        for (const t of tips) {
+          this.reach[t] = dist(p[0], p[t]) / size;
+          this.fold[t] = dist(p[0], p[t]) / Math.max(dist(p[0], p[t - 2]), 1e-3);
+          this.above[t] = p[t][1] < p[t - 3][1];
+        }
+
+        const ux = p[9][0] - p[5][0];
+        const uy = p[9][1] - p[5][1];
+        const gap = ux * ux + uy * uy;
+        this.cross = gap > (0.1 * size) ** 2
+          ? ((p[12][0] - p[8][0]) * ux + (p[12][1] - p[8][1]) * uy) / gap
+          : 1.0;
+
+        let bestPeak = 8;
+        for (const t of [12, 16]) {
+          if (p[t][1] < p[bestPeak][1]) bestPeak = t;
+        }
+        this.peak = bestPeak;
+        this.pinky_drop = (p[20][1] - p[17][1]) / size;
+
+        this.fist_mean = tips.reduce((s, t) => s + this.fold[t], 0) / 4;
+        this.fist_reach = Math.max(...tips.map((t) => this.reach[t]));
+
+        this.pinch = dist(p[4], p[8]) / size;
+        this.tilt = (p[9][1] - p[0][1]) / size;
+
+        this.gun_curl = Math.max(this.fold[12], this.fold[16], this.fold[20]);
+        this.thumb_rise = (p[2][1] - p[4][1]) / size;
+        this.thumb_out = dist(p[4], p[5]) / size;
+      }
+    }
+
+    function pairGaps(a, b) {
+      const s = (a.size + b.size) / 2;
+      let minTip = Infinity;
+      for (const i of [8, 12, 16]) {
+        for (const j of [8, 12, 16]) {
+          const d = dist(a.pts[i], b.pts[j]);
+          if (d < minTip) minTip = d;
+        }
+      }
+      return {
+        tips: minTip / s,
+        pinky: dist(a.pts[20], b.pts[20]) / s,
+        wrist: dist(a.pts[0], b.pts[0]) / s,
+        palm: dist(a.palm, b.palm) / s
+      };
+    }
+
+    function armsCrossed(a, b) {
+      if (!((a.side === "Left" && b.side === "Right") || (a.side === "Right" && b.side === "Left"))) {
+        return false;
+      }
+      const right = a.side === "Right" ? a : b;
+      const left = a.side === "Left" ? a : b;
+      return right.palm[0] < left.palm[0];
+    }
+
+    // ----- Sign readers -----
+    const READERS = {
+      gojo_satoru(hands) {
+        return hands.map((h) => [
+          {
+            up: Math.min(h.reach[8], h.reach[12]),
+            cross: h.cross,
+            curl: Math.max(h.fold[16], h.fold[20])
+          },
+          h.above[8] && h.above[12]
+        ]);
+      },
+      ryomen_sukuna(hands) {
+        if (hands.length < 2) return [];
+        const [a, b] = hands;
+        const g = pairGaps(a, b);
+        return [[
+          {
+            up: Math.min(a.reach[a.peak], b.reach[b.peak]),
+            pinky: Math.max(a.reach[20], b.reach[20]),
+            press: g.tips
+          },
+          a.above[a.peak] && b.above[b.peak] && g.wrist > 0.3
+        ]];
+      },
+      mahito(hands) {
+        if (hands.length < 2) return [];
+        const [a, b] = hands;
+        const g = pairGaps(a, b);
+        return [[
+          {
+            up: Math.min(a.reach[a.peak], b.reach[b.peak]),
+            drop: Math.min(a.pinky_drop, b.pinky_drop),
+            press: g.tips,
+            pinkies: g.pinky
+          },
+          a.above[a.peak] && b.above[b.peak] && g.wrist > 0.3
+        ]];
+      },
+      megumi_mahoraga(hands) {
+        if (hands.length < 2) return [];
+        const [a, b] = hands;
+        const g = pairGaps(a, b);
+        return [[
+          {
+            fist: Math.max(a.fist_mean, b.fist_mean),
+            reach: Math.max(a.fist_reach, b.fist_reach),
+            gap: g.palm
+          },
+          armsCrossed(a, b) && g.palm > 0.2
+        ]];
+      },
+      hakari_kinji(hands) {
+        if (hands.length < 2) return [];
+        return [[hands[0], hands[1]], [hands[1], hands[0]]].map(([ok, open_]) => [
+          {
+            pinch: ok.pinch,
+            ok_fingers: Math.min(ok.fold[12], ok.fold[16], ok.fold[20]),
+            flat: Math.min(open_.fold[8], open_.fold[12], open_.fold[16], open_.fold[20]),
+            tilt: open_.tilt,
+            lower: (open_.palm[1] - ok.palm[1]) / ok.size
+          },
+          true
+        ]);
+      },
+      okkotsu_yuta(hands) {
+        if (hands.length < 2) return [];
+        return hands.slice(0, 2).map((h) => [
+          {
+            up: h.reach[8],
+            straight: h.fold[8],
+            curl: h.gun_curl,
+            thumb_up: h.thumb_rise,
+            thumb_out: h.thumb_out
+          },
+          h.above[8]
+        ]);
+      },
+      higuruma_hiromi(hands, face) {
+        if (hands.length < 2 || !face) return [];
+        return [[
+          {
+            cover: Math.max(...hands.slice(0, 2).map((h) => dist(h.palm, face.mouth))) / face.w
+          },
+          true
+        ]];
+      }
+    };
+
+    function passesPose(pose, hands, face) {
+      const lim = LIMITS[pose];
+      for (const [values, gatesOk] of READERS[pose](hands, face)) {
+        if (!gatesOk) continue;
+        let ok = true;
+        for (const [k, v] of Object.entries(values)) {
+          const [op, thr] = lim[k];
+          if (op === "<" ? !(v < thr) : !(v > thr)) {
+            ok = false;
+            break;
+          }
+        }
+        if (ok) return true;
+      }
+      return false;
+    }
+
+    function decide(hands, face) {
+      for (const pose of ORDER) {
+        if (passesPose(pose, hands, face)) return pose;
+      }
+      return null;
+    }
+
+    // ----- Clean 5-color hand skeleton (no text/HUD clutter) -----
+    function drawCleanSkeleton(ctx, hands, scale, ox, oy) {
+      const lw = Math.max(2.5, Math.min(vw, vh) / 210);
+      const r = Math.max(4, Math.min(vw, vh) / 120);
+      for (const h of hands) {
+        for (const [chain, colour] of BONES) {
+          ctx.beginPath();
+          for (let i = 0; i < chain.length; i++) {
+            const pt = h.pts[chain[i]];
+            const sx = ox + pt[0] * scale;
+            const sy = oy + pt[1] * scale;
+            if (i === 0) ctx.moveTo(sx, sy);
+            else ctx.lineTo(sx, sy);
+          }
+          ctx.strokeStyle = colour;
+          ctx.lineWidth = lw;
+          ctx.lineJoin = "round";
+          ctx.lineCap = "round";
+          ctx.stroke();
+        }
+        ctx.fillStyle = "rgb(255, 200, 0)";
+        ctx.beginPath();
+        ctx.arc(ox + h.palm[0] * scale, oy + h.palm[1] * scale, r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    // ----- GIF overlay mapped to exact cover-cropped screen coordinates -----
+    function updateOverlay(pose) {
+      if (!pose || !assets[pose]) {
+        memeOverlay.style.display = "none";
+        if (lastOverlayPose !== null) {
+          memeOverlay.removeAttribute("src");
+          lastOverlayPose = null;
+        }
+        return;
+      }
+      const asset = assets[pose];
+      if (lastOverlayPose !== pose) {
+        memeOverlay.src = asset.url;
+        lastOverlayPose = pose;
+      }
+      const longest = Math.min(vh * MAX_SIZE, vw * 0.94);
+      const sh = Math.max(
+        8,
+        Math.floor(Math.min(smH, longest, longest / asset.aspect, vh * 0.96, (vw * 0.96) / asset.aspect))
+      );
+      const sw = Math.max(1, Math.round(sh * asset.aspect));
+      const x = smCenter[0] - sw / 2;
+      const y = smCenter[1] - sh / 2 - 0.05 * sh;
+
+      memeOverlay.style.left = `${x}px`;
+      memeOverlay.style.top = `${y}px`;
+      memeOverlay.style.width = `${sw}px`;
+      memeOverlay.style.height = `${sh}px`;
+      memeOverlay.style.display = "block";
+    }
+
+    // ----- Camera & MediaPipe loaders -----
+    async function loadModels() {
+      const vision = await FilesetResolver.forVisionTasks(WASM_URL);
+      const createPair = async (delegate) => {
+        const f = await FaceLandmarker.createFromOptions(vision, {
+          baseOptions: { modelAssetPath: MODEL_URLS.face, delegate },
+          runningMode: "VIDEO",
+          numFaces: 1
+        });
+        const h = await HandLandmarker.createFromOptions(vision, {
+          baseOptions: { modelAssetPath: MODEL_URLS.hand, delegate },
+          runningMode: "VIDEO",
+          numHands: 2
+        });
+        return [f, h];
+      };
+      try {
+        [faceLandmarker, handLandmarker] = await createPair("GPU");
+      } catch {
+        [faceLandmarker, handLandmarker] = await createPair("CPU");
+      }
+      modelsReady = true;
+      hideToast();
+    }
+
+    async function openCamera() {
+      if (stream) {
+        stream.getTracks().forEach((t) => t.stop());
+      }
+      stream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          facingMode: { ideal: facingMode },
+          width: { ideal: 1280 },
+          height: { ideal: 720 }
+        },
+        audio: false
+      });
+      videoEl.srcObject = stream;
+      await videoEl.play();
+
+      // Wait until real camera dimensions arrive
+      if (videoEl.videoWidth === 0 || videoEl.videoHeight === 0) {
+        await new Promise((resolve) => {
+          const onMeta = () => {
+            videoEl.removeEventListener("loadedmetadata", onMeta);
+            resolve();
+          };
+          videoEl.addEventListener("loadedmetadata", onMeta);
+        });
+      }
+
+      const rawW = videoEl.videoWidth || 1280;
+      const rawH = videoEl.videoHeight || 720;
+      // Cap detection canvas size for smooth FPS on mobile while drawing crisp video directly
+      const cap = 960;
+      const s = Math.min(1, cap / Math.max(rawW, rawH));
+      procCanvas.width = Math.max(1, Math.round(rawW * s));
+      procCanvas.height = Math.max(1, Math.round(rawH * s));
+
+      camReady = true;
+      tapFallback.classList.remove("show");
+      resizeStage();
+    }
+
+    // ----- Main full-screen loop -----
+    function loop() {
+      requestAnimationFrame(loop);
+      if (!camReady || videoEl.readyState < 2) return;
+
+      const srcW = videoEl.videoWidth || procCanvas.width;
+      const srcH = videoEl.videoHeight || procCanvas.height;
+      const W = procCanvas.width;
+      const H = procCanvas.height;
+
+      // Exact cover-fit transform shared by camera, skeleton lines, and GIF overlay
+      const coverScale = Math.max(vw / srcW, vh / srcH);
+      const drawW = srcW * coverScale;
+      const drawH = srcH * coverScale;
+      const ox = (vw - drawW) / 2;
+      const oy = (vh - drawH) / 2;
+
+      // Draw crisp full-screen camera frame
+      vctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      vctx.fillStyle = "#000";
+      vctx.fillRect(0, 0, vw, vh);
+      vctx.save();
+      if (flipVideo) {
+        vctx.translate(vw, 0);
+        vctx.scale(-1, 1);
+      }
+      vctx.drawImage(videoEl, ox, oy, drawW, drawH);
+      vctx.restore();
+
+      sctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      sctx.clearRect(0, 0, vw, vh);
+
+      if (!modelsReady) return;
+
+      // Feed mirrored/unmirrored frame to MediaPipe matching display orientation
+      pctx.save();
+      if (flipVideo) {
+        pctx.translate(W, 0);
+        pctx.scale(-1, 1);
+      }
+      pctx.drawImage(videoEl, 0, 0, W, H);
+      pctx.restore();
+
+      const ts = nextTimestamp();
+      const fr = faceLandmarker.detectForVideo(procCanvas, ts);
+      const hr = handLandmarker.detectForVideo(procCanvas, ts);
+
+      const face = fr.faceLandmarks && fr.faceLandmarks.length > 0
+        ? new Face(fr.faceLandmarks[0], W, H)
+        : null;
+      const rawHands = hr.landmarks || [];
+      const sides = (hr.handedness || []).map((hd) => (hd && hd[0] ? hd[0].categoryName : null));
+      const hands = rawHands.map((h, i) => new Hand(h, W, H, sides[i] ?? null));
+
+      // Scale factor from procCanvas coordinates -> viewport CSS pixels
+      const mapScale = Math.max(vw / W, vh / H);
+      const mapOx = (vw - W * mapScale) / 2;
+      const mapOy = (vh - H * mapScale) / 2;
+
+      const raw = decide(hands, face);
+      let fired = null;
+      for (const p of POSES) {
+        arm[p] = raw === p ? arm[p] + 1 : 0;
+        if (raw === p && arm[p] >= (ARM[p] ?? 3)) fired = p;
+      }
+
+      if (fired) {
+        shown = fired;
+        hold = HOLD_FRAMES;
+      } else if (hold > 0) {
+        hold -= 1;
+      } else {
+        shown = null;
+      }
+
+      if (face) {
+        const fx = mapOx + face.center[0] * mapScale;
+        const fy = mapOy + face.center[1] * mapScale;
+        const fh = face.h * FACE_SCALE * mapScale;
+        if (smCenter === null) {
+          smCenter = [fx, fy];
+          smH = fh;
+        } else {
+          smCenter = [0.7 * smCenter[0] + 0.3 * fx, 0.7 * smCenter[1] + 0.3 * fy];
+          smH = 0.7 * smH + 0.3 * fh;
+        }
+      } else if (smCenter === null) {
+        smCenter = [vw / 2, vh / 2];
+        smH = vh * 0.45;
+      }
+
+      updateOverlay(shown);
+
+      if (showSkeleton) {
+        drawCleanSkeleton(sctx, hands, mapScale, mapOx, mapOy);
+      }
+    }
+
+    // ----- Invisible controls: double-tap switches Front <-> Back camera; H toggles skeleton -----
+    async function switchCamera() {
+      const nextMode = facingMode === "user" ? "environment" : "user";
+      facingMode = nextMode;
+      flipVideo = nextMode === "user";
+      smCenter = null;
+      smH = null;
+      try {
+        await openCamera();
+        showToast(nextMode === "user" ? "Front camera" : "Back camera", 900);
+      } catch {
+        // Revert if device has no second camera
+        facingMode = nextMode === "user" ? "environment" : "user";
+        flipVideo = facingMode === "user";
+        showToast("Only one camera found", 1200);
+      }
+    }
+
+    let lastTap = 0;
+    stage.addEventListener("touchend", (e) => {
+      const now = Date.now();
+      if (now - lastTap < 300 && e.touches.length === 0) {
+        e.preventDefault();
+        switchCamera();
+        lastTap = 0;
+      } else {
+        lastTap = now;
+      }
+    }, { passive: false });
+
+    stage.addEventListener("dblclick", () => {
+      switchCamera();
+    });
+
+    window.addEventListener("keydown", (e) => {
+      const k = e.key.toLowerCase();
+      if (k === "h") showSkeleton = !showSkeleton;
+      else if (k === "f") flipVideo = !flipVideo;
+      else if (k === "c") switchCamera();
+    });
+
+    // ----- Auto-start immediately on site open -----
+    async function boot() {
+      showToast("Loading...");
+      const camPromise = openCamera().catch((err) => {
+        console.warn("Auto camera start failed:", err);
+        tapFallback.classList.add("show");
+        hideToast();
+        return null;
+      });
+      const modelPromise = loadModels().catch((err) => {
+        console.error("Model load error:", err);
+        showToast("Model load failed", 2500);
+      });
+      await Promise.all([camPromise, modelPromise]);
+    }
+
+    tapBtn.onclick = async () => {
+      try {
+        await openCamera();
+        if (!modelsReady) {
+          showToast("Loading...");
+          await loadModels();
+        }
+      } catch (err) {
+        console.error(err);
+        showToast("Allow camera permission", 2200);
+      }
+    };
+
+    requestAnimationFrame(loop);
+    boot();
+  </script>
+</body>
+</html>
